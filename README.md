@@ -196,7 +196,7 @@ The number of full acquisitions that complete will be equal to the number of fra
 | $(P)FILE:CAPTURE | Enable/disable file capture |
 | $(P)FILE:NAME | File name for captured data |
 | $(P)FILE:PATH | File path for captured data |
-| $(P)FILE:NUM_CAPTURED | Number of images captured while file capture is on |
+| $(P)FILE:NUM_CAPTURED | Number of frames committed to the file while file capture is on. An acquisition whose final image could not be read ends (`$(P)ACQ:STATUS` returns to 0) without incrementing it. |
 | $(P)FILE:NUM_PROCESSED | Number of scans processed during a single acquisition |
 
 ## Detector Parameters
@@ -293,3 +293,13 @@ from a1soft.ophyd import SpectrumAnalyzer
 # Example usage
 device = SpectrumAnalyzer('PREFIX:', name='sa')
 ```
+
+## Tests
+
+| Suite | Command | Needs |
+|-------|---------|-------|
+| Unit | `pytest tests/unit_tests` | nothing |
+| Simulation | `pytest tests/sim_tests` | free TCP ports 1234-1236 on 127.0.0.1; run in its own pytest process |
+| Acceptance | `pytest tests/acceptance_tests --prefix=<PV prefix>` | a running IOC connected to the detector |
+
+The simulation tests run the IOC and the Ophyd device against a fake GATE server (`tests/sim_tests/fake_gate.py`). Channel Access stays on loopback on port 5094, so no live PV is reachable.

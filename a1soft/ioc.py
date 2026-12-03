@@ -131,14 +131,26 @@ class DetectorTCPClient:
     async def get_image(self) -> dict[str, Any] | None:
         """Request the current image and return the reply to this request.
 
-        Data socket replies carry no request id, so requests are serialized and each
-        request consumes its own reply even if the caller is cancelled. A reply that
-        arrives after ``IMAGE_TIMEOUT`` is discarded by the next request.
+        Data socket replies carry no request id, so requests are serialized. A caller
+        cancelled while waiting for its turn sends nothing; once a request is sent it
+        consumes its own reply even if the caller is cancelled. If no reply arrives
+        within ``IMAGE_TIMEOUT`` the client reconnects (with ``auto_reconnect``) so the
+        late reply cannot be taken as the reply to a later request.
         """
-        return await asyncio.shield(self._request_image())
+        await self._data_lock.acquire()
+        return await asyncio.shield(self._exchange_image())
 
-    async def _request_image(self) -> dict[str, Any] | None:
-        async with self._data_lock:
+    async def _exchange_image(self) -> dict[str, Any] | None:
+        """Send GET_IMAGE and wait for its reply, then release ``_data_lock``.
+
+        The lock is released here rather than by the caller because the caller may
+        stop waiting while this exchange continues: the lock must stay held until the
+        reply arrives or times out, so at most one request is outstanding on the data
+        socket.
+        """
+        try:
+            if not self.connected:
+                return None
             while not self._data_queue.empty():
                 self._data_queue.get_nowait()
                 logger.warning("Discarding image from an earlier GET_IMAGE request")
@@ -148,8 +160,13 @@ class DetectorTCPClient:
                     self._data_queue.get(), timeout=self.IMAGE_TIMEOUT
                 )
             except asyncio.TimeoutError:
-                logger.error(f"No image received within {self.IMAGE_TIMEOUT}s")
+                logger.error(
+                    f"No image received within {self.IMAGE_TIMEOUT}s, reconnecting"
+                )
+                self._trigger_reconnect()
                 return None
+        finally:
+            self._data_lock.release()
 
     async def get_live_data(self) -> dict[str, Any] | None:
         """Get live data from the live queue (non-blocking)."""
@@ -697,22 +714,26 @@ class DetectorTCPClient:
         if not get_response:
             return None
 
-        # Wait for response from background reader
+        # Wait for response from background reader. Shielding the future tells a
+        # cancelled caller (e.g. an expired asyncio.wait_for), whose cancellation must
+        # propagate, apart from a reconnect, which cancels the future itself.
         try:
-            response = await asyncio.wait_for(
-                response_future, timeout=self.RESPONSE_TIMEOUT
+            return await asyncio.wait_for(
+                asyncio.shield(response_future), timeout=self.RESPONSE_TIMEOUT
             )
-            return response
         except asyncio.TimeoutError:
             logger.error(f"Timeout waiting for response to {cmd_type} command")
             self._pending_responses.pop(cmd_id, None)
             response_future.cancel()
             return None
         except asyncio.CancelledError:
+            self._pending_responses.pop(cmd_id, None)
+            if not response_future.cancelled():
+                response_future.cancel()
+                raise
             logger.warning(
                 f"Response cancelled for {cmd_type} command (likely reconnecting)"
             )
-            self._pending_responses.pop(cmd_id, None)
             return None
 
     async def _read_data(self) -> dict[str, Any] | None:
@@ -1360,7 +1381,7 @@ class DetectorIOC(PVGroup):
         param_name = self._pvs_to_param_names[instance]
 
         async with self._detector_ready_lock:
-            if self.acquire.value == 1 or self.acquisition_status.value == 1:
+            if self.acquisition_status.value == 1:
                 raise RuntimeError(
                     f"Cannot set detector parameter {param_name} while acquisition is active"
                 )
@@ -1681,15 +1702,17 @@ class DetectorIOC(PVGroup):
             self.tcp_client.get_parameter(self._pvs_to_param_names[self.deflX]),
         )
 
-        if data:
-            # Note: max_count is now monitored via live data port when live monitoring is enabled
-            # This provides much more frequent monitoring for emergency detection
-            data["deflX"] = response["values"][0]["value"]
-            await self.total_intensity.write(data["channel_2_sum"])
-            return data
-        else:
+        if not data:
             logger.warning("Failed to read image data")
-        return None
+            return None
+        if not response:
+            logger.warning("Failed to read deflX for the image")
+            return None
+        # Note: max_count is now monitored via live data port when live monitoring is enabled
+        # This provides much more frequent monitoring for emergency detection
+        data["deflX"] = response["values"][0]["value"]
+        await self.total_intensity.write(data["channel_2_sum"])
+        return data
 
     @file_capture.putter
     async def file_capture(
@@ -1890,14 +1913,22 @@ class DetectorIOC(PVGroup):
                     async with self._file_capture_lock:
                         index = self.num_captured.value
                         data = await self._get_current_frame()
-                        await self.writer.write_image(index, data)
-                        # Capture metadata for the first frame
-                        if not self._written_metadata:
-                            self._write_metadata()
-                        await self.num_captured.write(index + 1)
-                        logger.info(
-                            f"Committing frame {self.num_captured.value} to file"
-                        )
+                        if data is None:
+                            # NUM_CAPTURED is not advanced: clients see ACQ:STATUS
+                            # return to 0 without a new frame
+                            logger.error(
+                                f"Final image of frame {index} not received, "
+                                "frame not committed"
+                            )
+                        else:
+                            await self.writer.write_image(index, data)
+                            # Capture metadata for the first frame
+                            if not self._written_metadata:
+                                self._write_metadata()
+                            await self.num_captured.write(index + 1)
+                            logger.info(
+                                f"Committing frame {self.num_captured.value} to file"
+                            )
                 # Signal to acquire putter that acquisition finished naturally
                 self._natural_acquisition_finish = True
                 await self.acquire.write(0)
@@ -1959,13 +1990,18 @@ class DetectorIOC(PVGroup):
     async def acquire(self, instance: Any, value: int) -> int:
         """Start acquisition on 1; on 0, stop whatever acquisition the detector runs.
 
-        Stopping asks the detector for its state rather than trusting ACQUIRE or the
-        cached STATE, so an acquisition started from GATE is stopped as well.
+        ACQ:STATUS, not ACQUIRE, tells whether an EPICS acquisition is active: it is
+        reset before ACQUIRE when an acquisition ends. Stopping asks the detector for
+        its state rather than trusting ACQUIRE or the cached STATE, so an acquisition
+        started from GATE is stopped as well.
         """
         async with self._acquire_lock:
             if value > 0:
-                if instance.value == value:
-                    logger.error(f"Acquire is already '{value}'")
+                if self.acquisition_status.value == 1:
+                    logger.error("Acquisition is already active")
+                    # Publish ACQ:STATUS=1 again so the client that asked to start
+                    # sees the acquisition is active and can wait for it to end
+                    await self.acquisition_status.write(1)
                     return value
                 if self.max_count_exceeded.value == "Yes":
                     raise RuntimeError(

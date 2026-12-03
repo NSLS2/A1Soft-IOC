@@ -146,21 +146,29 @@ async def test_cleanup_connections_drains_data_queues(tcp_client):
 
 
 def _serve_images(tcp_client, mock_json_writer, latencies):
-    """Answer the n-th GET_IMAGE with frame {"request": n} after latencies[n - 1] s."""
-    sent = 0
+    """Answer the n-th GET_IMAGE with frame {"request": n} after latencies[n - 1] s.
+
+    Replies keep request order, like the single data socket. Returns the send times.
+    """
+    sends = []
+    last_reply = 0.0
 
     def write(msg):
-        nonlocal sent
+        nonlocal last_reply
         if b"GET_IMAGE" in msg:
-            sent += 1
-            asyncio.get_running_loop().call_later(
-                latencies[sent - 1],
-                tcp_client._data_queue.put_nowait,
-                {"request": sent},
+            loop = asyncio.get_running_loop()
+            sends.append(loop.time())
+            # Timers due at the same time may fire in any order: keep them 1 ms apart
+            last_reply = max(
+                loop.time() + latencies[len(sends) - 1], last_reply + 0.001
+            )
+            loop.call_at(
+                last_reply, tcp_client._data_queue.put_nowait, {"request": len(sends)}
             )
 
     mock_json_writer.write = MagicMock(side_effect=write)
     _prepare_client_for_send(tcp_client, mock_json_writer)
+    return sends
 
 
 @pytest.mark.asyncio
@@ -181,14 +189,54 @@ async def test_get_image_reply_stays_paired_after_caller_times_out(
 
 
 @pytest.mark.asyncio
-async def test_get_image_discards_reply_arriving_after_timeout(
+async def test_get_image_timeout_reconnects_before_next_request(mock_json_writer):
+    """A reply later than IMAGE_TIMEOUT must not be returned for a later request.
+
+    Replies arrive in request order, so a request sent before the late reply arrives
+    would take it. The client reconnects instead and sends nothing until reconnected.
+    """
+    client = DetectorTCPClient()  # auto_reconnect, as in the IOC
+    client.IMAGE_TIMEOUT = 0.02
+    # Reply 1 arrives 10 ms after its request expired, while a new one would wait
+    _serve_images(client, mock_json_writer, latencies=[0.03, 0.01])
+
+    assert await client.get_image() is None
+    assert await client.get_image() is None  # reconnect pending: nothing sent
+    await asyncio.sleep(0.03)  # the late reply to request 1 arrives
+    await client._cleanup_connections()  # first step of the reconnect loop
+    _prepare_client_for_send(client, mock_json_writer)  # reconnected
+
+    assert await client.get_image() == {"request": 2}
+
+
+@pytest.mark.asyncio
+async def test_get_image_caller_cancelled_before_its_turn_sends_nothing(
     tcp_client, mock_json_writer
 ):
-    """An image arriving after IMAGE_TIMEOUT belongs to the expired request."""
-    tcp_client.IMAGE_TIMEOUT = 0.02
-    _serve_images(tcp_client, mock_json_writer, latencies=[0.05, 0.01])
+    """A caller that gives up while another image request is in flight must not
+    leave a request behind to delay later ones, such as the final frame."""
+    sends = _serve_images(tcp_client, mock_json_writer, latencies=[0.05, 0.01])
+    first = asyncio.ensure_future(tcp_client.get_image())
+    await asyncio.sleep(0)  # the first request takes its turn
 
-    assert await tcp_client.get_image() is None
-    await asyncio.sleep(0.05)  # the late reply to request 1 is now queued
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(tcp_client.get_image(), timeout=0.01)
+    assert await first == {"request": 1}
+    await asyncio.sleep(0.03)
 
-    assert await tcp_client.get_image() == {"request": 2}
+    assert len(sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_send_command_propagates_caller_cancellation(
+    tcp_client, mock_json_writer
+):
+    """Cancelling the caller, e.g. an expiring asyncio.wait_for around a state poll,
+    must cancel send_command. Swallowing it kept such timeouts from ever firing."""
+    _prepare_client_for_send(tcp_client, mock_json_writer)
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(
+            tcp_client.send_command("GET", parameter="state"), timeout=0.05
+        )
+    assert tcp_client._pending_responses == {}

@@ -1,6 +1,7 @@
 """Unit tests for DetectorIOC acquisition control and max count safety handling."""
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -14,7 +15,7 @@ class FakeDetector:
     """
 
     def __init__(self):
-        self.params = {"state": "STANDBY"}
+        self.params = {"state": "STANDBY", "deflX": 0.0}
         self.actions = []
         self.stop_time = 0.0
 
@@ -139,3 +140,21 @@ async def test_live_monitor_keeps_running_after_an_error(ioc):
 
     await wait_until(lambda: ioc.live_max_count.value == 42, timeout=3.0)
     await ioc.live_monitoring.write("Off")
+
+
+@pytest.mark.asyncio
+async def test_missing_final_image_is_not_counted_as_captured(ioc):
+    """If the final image never arrives, the acquisition must end (ACQ:STATUS 0)
+    without advancing NUM_CAPTURED, so clients fail the trigger instead of recording
+    a frame that was never saved."""
+    ioc.tcp_client.get_image = AsyncMock(return_value=None)
+    ioc.writer._image_queue = asyncio.Queue()
+    await ioc.file_capture.write("On", verify_value=False)
+    await ioc.acquire.write(1)
+    await ioc.state.write("RUNNING")
+
+    await ioc.state.write("STANDBY")
+
+    assert ioc.acquisition_status.value == 0
+    assert ioc.num_captured.value == 0
+    assert ioc.writer._image_queue.empty()
