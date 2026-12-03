@@ -3,6 +3,7 @@
 import asyncio
 from unittest.mock import MagicMock, patch
 import numpy as np
+import h5py
 import pytest
 
 from a1soft.ioc import DetectorWriter
@@ -546,6 +547,39 @@ class TestWriteAggregate:
 
         # Should have both entries
         assert writer._deflx_to_index == {1.0: 0, 2.0: 1}
+
+    @pytest.mark.asyncio
+    async def test_aggregate_counts_each_acquisition_once(self, writer, tmp_path):
+        """Intermediate frames are cumulative within an acquisition (same index), so
+        they must replace that acquisition's contribution rather than add to it."""
+
+        def frame(value, deflx):
+            return {
+                "cur_height": 2,
+                "cur_width": 3,
+                "channel_2_data": np.full((2, 3), value, dtype=np.uint32),
+                "deflX": deflx,
+            }
+
+        await writer.open(str(tmp_path), "agg", aggregate_mode=True)
+        path = writer._full_file_path
+        writes = [
+            (0, frame(1, 1.0)),  # acquisition 0: three sweeps, cumulative
+            (0, frame(3, 1.0)),
+            (0, frame(6, 1.0)),
+            (1, frame(10, 2.0)),  # acquisition 1: two sweeps
+            (1, frame(20, 2.0)),
+            (2, frame(5, 1.0)),  # acquisition 2 repeats deflector_x 1.0
+        ]
+        for index, data in writes:
+            await writer.write_image(index, data)
+        await writer.close()
+
+        with h5py.File(path, "r") as f:
+            analyzer = f["entry/instrument/analyzer"]
+            np.testing.assert_array_equal(analyzer["deflector_x"][:], [1.0, 2.0])
+            np.testing.assert_array_equal(analyzer["data"][:, 0, 0], [6 + 5, 20])
+            np.testing.assert_array_equal(analyzer["num_contributions"][:], [2, 1])
 
 
 class TestTryWriteFramesAggregate:

@@ -159,13 +159,13 @@ Here are the tables of EPICS PVs that are hosted by the Caproto server. They are
 
 | PV Name | Description |
 |---------|-------------|
-| $(P)ACQUIRE | Starts acquiring when set to 1. Stops when set to 0. Does not do anything if already running. |
+| $(P)ACQUIRE | Starts acquiring when set to 1; does nothing if already acquiring. Setting 0 stops any acquisition the detector is running, including one started from GATE. |
 | $(P)ACQ:STATUS | Status of the acquisition started via EPICS |
 | $(P)LIVE:MONITORING | Enable/disable live data monitoring from live_port |
 | $(P)LIVE:MAX_COUNT | Current maximum pixel count from live data stream |
 | $(P)LIVE:LAST_UPDATE | Timestamp of last live data update |
 | $(P)LIVE:MAX_COUNT_THRESH | Threshold for the maximum value of a single pixel of the detector |
-| $(P)LIVE:MAX_COUNT_EXCEEDED | Indicates if the maximum count has exceeded the threshold |
+| $(P)LIVE:MAX_COUNT_EXCEEDED | Indicates if the maximum count has exceeded the threshold. On exceeding it, the IOC stops the acquisition, turns the detector off, and stops live monitoring; acquisition cannot start until this is reset to No |
 | $(P)LIVE:MAX_COUNT_AVG_N | Window size for averaging the max count (i.e. average over the last n max counts) |
 
 ## Detector Control

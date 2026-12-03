@@ -59,6 +59,7 @@ class DetectorTCPClient:
     """TCP client to communicate with LabView detector system using asyncio streams."""
 
     RESPONSE_TIMEOUT = 30.0  # seconds to wait for a command response
+    IMAGE_TIMEOUT = 10.0  # seconds to wait for a GET_IMAGE reply on the data socket
 
     def __init__(
         self,
@@ -127,13 +128,37 @@ class DetectorTCPClient:
         else:
             self._current_cmd_id = value
 
-    async def get_data(self) -> dict[str, Any] | None:
-        """Get data from the data queue."""
-        return await self._data_queue.get()
+    async def get_image(self) -> dict[str, Any] | None:
+        """Request the current image and return the reply to this request.
+
+        Data socket replies carry no request id, so requests are serialized and each
+        request consumes its own reply even if the caller is cancelled. A reply that
+        arrives after ``IMAGE_TIMEOUT`` is discarded by the next request.
+        """
+        return await asyncio.shield(self._request_image())
+
+    async def _request_image(self) -> dict[str, Any] | None:
+        async with self._data_lock:
+            while not self._data_queue.empty():
+                self._data_queue.get_nowait()
+                logger.warning("Discarding image from an earlier GET_IMAGE request")
+            await self.send_command("ACTION", action="GET_IMAGE", get_response=False)
+            try:
+                return await asyncio.wait_for(
+                    self._data_queue.get(), timeout=self.IMAGE_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                logger.error(f"No image received within {self.IMAGE_TIMEOUT}s")
+                return None
 
     async def get_live_data(self) -> dict[str, Any] | None:
         """Get live data from the live queue (non-blocking)."""
         return await self._live_queue.get()
+
+    def discard_live_data(self) -> None:
+        """Drop queued live frames, e.g. ones received before monitoring started."""
+        while not self._live_queue.empty():
+            self._live_queue.get_nowait()
 
     async def connect(self) -> None:
         """Connect to all three TCP ports using asyncio streams."""
@@ -967,6 +992,8 @@ class DetectorWriter:
         self._aggregate_mode: bool = False
         self._precision: int = 2
         self._deflx_to_index: dict[float, int] = {}
+        # (index, rounded deflector_x, frame) of the latest aggregate write
+        self._last_aggregate_write: tuple[int, float, np.ndarray] | None = None
 
     async def write_image(self, index: int, data: dict[str, Any]) -> None:
         """Queue an image for writing."""
@@ -1103,16 +1130,28 @@ class DetectorWriter:
         deflx_field: NXfield,
         contrib_field: NXfield,
     ) -> None:
-        """Write frames in aggregate mode, summing by deflector_x."""
-        for _, data in frames:
+        """Write frames in aggregate mode, summing acquisitions by deflector_x.
+
+        Frames are cumulative within an acquisition (one ``index``), so a frame with
+        the same index and deflector_x as the previous write replaces that
+        acquisition's contribution instead of adding to it.
+        """
+        for index, data in frames:
             deflx_raw = data["deflX"]
             deflx_rounded = round(deflx_raw, self._precision)
+            frame = data["channel_2_data"]
+            last = self._last_aggregate_write
 
-            if deflx_rounded in self._deflx_to_index:
+            if last is not None and last[:2] == (index, deflx_rounded):
+                # Update of the acquisition written last: swap its previous frame out
+                idx = self._deflx_to_index[deflx_rounded]
+                existing = data_field[idx, :, :].nxvalue
+                data_field[idx, :, :] = existing - last[2] + frame
+            elif deflx_rounded in self._deflx_to_index:
                 # Aggregate: add to existing frame
                 idx = self._deflx_to_index[deflx_rounded]
                 existing = data_field[idx, :, :].nxvalue
-                data_field[idx, :, :] = existing + data["channel_2_data"]
+                data_field[idx, :, :] = existing + frame
                 contrib_field[idx] = contrib_field[idx].nxvalue + 1
             else:
                 # New deflector_x: append new frame
@@ -1122,9 +1161,10 @@ class DetectorWriter:
                 data_field.resize(size, axis=0)
                 deflx_field.resize(size, axis=0)
                 contrib_field.resize(size, axis=0)
-                data_field[idx, :, :] = data["channel_2_data"]
+                data_field[idx, :, :] = frame
                 deflx_field[idx] = deflx_rounded
                 contrib_field[idx] = 1
+            self._last_aggregate_write = (index, deflx_rounded, frame)
 
     async def _image_writer(self) -> None:
         """Background task that writes frames from queue to file with retry logic."""
@@ -1231,6 +1271,7 @@ class DetectorWriter:
         self._aggregate_mode = aggregate_mode
         self._precision = precision
         self._deflx_to_index.clear()
+        self._last_aggregate_write = None
         logger.info(
             f"Opening file: {self._full_file_path} (aggregate={aggregate_mode})"
         )
@@ -1308,6 +1349,7 @@ class DetectorWriter:
         self._pending_fields.clear()
         self._aggregate_mode = False
         self._deflx_to_index.clear()
+        self._last_aggregate_write = None
 
 
 class DetectorIOC(PVGroup):
@@ -1634,14 +1676,11 @@ class DetectorIOC(PVGroup):
         self._param_names_to_pvs = {v: k for k, v in self._pvs_to_param_names.items()}
 
     async def _get_current_frame(self) -> dict[str, Any] | None:
-        _, response = await asyncio.gather(
-            self.tcp_client.send_command(
-                "ACTION", action="GET_IMAGE", get_response=False
-            ),
+        data, response = await asyncio.gather(
+            self.tcp_client.get_image(),
             self.tcp_client.get_parameter(self._pvs_to_param_names[self.deflX]),
         )
 
-        data = await self.tcp_client.get_data()
         if data:
             # Note: max_count is now monitored via live data port when live monitoring is enabled
             # This provides much more frequent monitoring for emergency detection
@@ -1735,8 +1774,11 @@ class DetectorIOC(PVGroup):
         logger.warning(f"Failed to get detector state response: {response}")
         return None
 
-    async def _wait_for_state(self, target_state: str) -> None:
-        """Wait for detector state to reach target state by actively polling."""
+    async def _wait_for_state(self, target_state: str, update_pv: bool = True) -> None:
+        """Wait for detector state to reach target state by actively polling.
+
+        With ``update_pv`` the STATE PV is written once the target is reached.
+        """
         while self.tcp_client.connected:
             response = await self.tcp_client.get_parameter(
                 self._pvs_to_param_names[self.state]
@@ -1744,8 +1786,8 @@ class DetectorIOC(PVGroup):
             if response and "values" in response:
                 current_state = response["values"][0]["value"]
                 if current_state == target_state:
-                    # Also update the local PV for consistency
-                    await self.state.write(current_state)
+                    if update_pv:
+                        await self.state.write(current_state)
                     return
             await asyncio.sleep(0.05)
 
@@ -1915,14 +1957,16 @@ class DetectorIOC(PVGroup):
 
     @acquire.putter
     async def acquire(self, instance: Any, value: int) -> int:
-        """Start acquisition when PV is written to."""
-        async with self._acquire_lock:
-            if instance.value == value:
-                msg = f"Acquire is already '{value}'"
-                logger.error(msg)
-                return value
+        """Start acquisition on 1; on 0, stop whatever acquisition the detector runs.
 
+        Stopping asks the detector for its state rather than trusting ACQUIRE or the
+        cached STATE, so an acquisition started from GATE is stopped as well.
+        """
+        async with self._acquire_lock:
             if value > 0:
+                if instance.value == value:
+                    logger.error(f"Acquire is already '{value}'")
+                    return value
                 if self.max_count_exceeded.value == "Yes":
                     raise RuntimeError(
                         (
@@ -1960,17 +2004,34 @@ class DetectorIOC(PVGroup):
                     await self.acquisition_status.write(0)
                     logger.info("Acquisition finished naturally, skipping STOP command")
                 else:
-                    # Acquisition is being interrupted, send STOP command
-                    if self.state.value != "STANDBY":
+                    # Acquisition is being interrupted. Read the state without writing
+                    # STATE: a STANDBY write here could commit a frame and re-enter
+                    # this putter while _acquire_lock is held.
+                    state = await self._get_detector_parameter_value(
+                        self._pvs_to_param_names[self.state]
+                    )
+                    if state != "STANDBY":
                         response: (
                             dict[str, Any] | None
                         ) = await self.tcp_client.send_command("ACTION", action="STOP")
-                        if response:
-                            await self.acquisition_status.write(0)
-                            logger.info("Acquisition stopped")
-                        else:
+                        if not response:
                             logger.error("Failed to stop acquisition")
                             return instance.value
+                        logger.info("Acquisition stopped")
+                    await self.acquisition_status.write(0)
+                    if state != "STANDBY":
+                        # Hold _acquire_lock until the detector has stopped: a second
+                        # ACQUIRE=0 (e.g. unstage right after an emergency) must not
+                        # send STOP again, and the emergency's DET_OFF follows the stop
+                        try:
+                            await asyncio.wait_for(
+                                self._wait_for_state("STANDBY", update_pv=False),
+                                timeout=5.0,
+                            )
+                        except asyncio.TimeoutError:
+                            logger.warning(
+                                "Detector did not reach STANDBY within 5s of STOP"
+                            )
 
             return value
 
@@ -2040,6 +2101,9 @@ class DetectorIOC(PVGroup):
             max_count_win_size = int(self.max_count_win_size.value)
             async with self._count_queue_lock:
                 self._count_queue = deque(maxlen=max_count_win_size)
+            # Frames queued before (re)start, e.g. the one that tripped the last
+            # emergency, must not count towards the new average
+            self.tcp_client.discard_live_data()
 
             while self.live_monitoring.value == "On":
                 try:
@@ -2079,7 +2143,6 @@ class DetectorIOC(PVGroup):
                     break
                 except Exception as e:
                     logger.error(f"Error in live monitor loop: {e}")
-                    await self.live_status.write(f"Error: {str(e)}")
                     await asyncio.sleep(1.0)  # Wait before retrying
 
         except asyncio.CancelledError:
@@ -2097,15 +2160,14 @@ class DetectorIOC(PVGroup):
                 self.max_count_exceeded.write("Yes"),
             )
 
-            # Stop acquisition if running
-            if self.acquire.value == 1:
-                logger.critical("Emergency: Stopping acquisition")
-                await self.acquire.write(0)
+            # Stop acquisition; the detector may be running even when ACQUIRE is 0
+            logger.critical("Emergency: Stopping acquisition")
+            await self.acquire.write(0)
 
-            # Turn off detector
-            if self.det_off.value == "No":
-                logger.critical("Emergency: Turning off detector")
-                await self.det_off.write("Yes")
+            # Turn off detector. DET:OFF stays "Yes" after any earlier DET_OFF, so it
+            # cannot tell whether the detector is on; always send the action.
+            logger.critical("Emergency: Turning off detector")
+            await self.det_off.write("Yes")
 
             # Stop live monitoring
             await self.live_monitoring.write("Off")

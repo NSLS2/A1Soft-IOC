@@ -143,3 +143,52 @@ async def test_cleanup_connections_drains_data_queues(tcp_client):
 
     assert tcp_client._data_queue.empty()
     assert tcp_client._live_queue.empty()
+
+
+def _serve_images(tcp_client, mock_json_writer, latencies):
+    """Answer the n-th GET_IMAGE with frame {"request": n} after latencies[n - 1] s."""
+    sent = 0
+
+    def write(msg):
+        nonlocal sent
+        if b"GET_IMAGE" in msg:
+            sent += 1
+            asyncio.get_running_loop().call_later(
+                latencies[sent - 1],
+                tcp_client._data_queue.put_nowait,
+                {"request": sent},
+            )
+
+    mock_json_writer.write = MagicMock(side_effect=write)
+    _prepare_client_for_send(tcp_client, mock_json_writer)
+
+
+@pytest.mark.asyncio
+async def test_get_image_reply_stays_paired_after_caller_times_out(
+    tcp_client, mock_json_writer
+):
+    """A caller giving up on a slow image must not leave it for the next request.
+
+    The data socket replies carry no request id; a leftover image would be returned
+    for every later request, shifting all saved frames by one.
+    """
+    _serve_images(tcp_client, mock_json_writer, latencies=[0.05, 0.01])
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(tcp_client.get_image(), timeout=0.01)
+
+    assert await tcp_client.get_image() == {"request": 2}
+
+
+@pytest.mark.asyncio
+async def test_get_image_discards_reply_arriving_after_timeout(
+    tcp_client, mock_json_writer
+):
+    """An image arriving after IMAGE_TIMEOUT belongs to the expired request."""
+    tcp_client.IMAGE_TIMEOUT = 0.02
+    _serve_images(tcp_client, mock_json_writer, latencies=[0.05, 0.01])
+
+    assert await tcp_client.get_image() is None
+    await asyncio.sleep(0.05)  # the late reply to request 1 is now queued
+
+    assert await tcp_client.get_image() == {"request": 2}
